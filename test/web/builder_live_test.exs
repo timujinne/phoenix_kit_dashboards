@@ -100,10 +100,11 @@ defmodule PhoenixKitDashboards.Web.BuilderLiveTest do
       {:ok, view, _html} = live(conn, "/en/admin/dashboards/#{dashboard.uuid}")
       html = render_hook(view, "add_widget_at", %{"key" => "core.note", "x" => 6, "y" => 3})
 
+      # Its column, risen to the top of an empty board.
       assert [inst] = Dashboards.get(dashboard.uuid).layout
-      assert %{"x" => 6, "y" => 3} = Layout.placement(inst, "l1")
+      assert %{"x" => 6, "y" => 0} = Layout.placement(inst, "l1")
       assert html =~ ~s(grid-column: 7 / span)
-      assert html =~ ~s(grid-row: 4 / span)
+      assert html =~ ~s(grid-row: 1 / span)
     end
 
     test "add_widget_px drops a catalog drag at exact px (pixel dashboard)", %{conn: conn} do
@@ -150,26 +151,58 @@ defmodule PhoenixKitDashboards.Web.BuilderLiveTest do
       # The grid pane renders even with zero widgets (hint floats over it)...
       assert html =~ ~s(id="dashboard-grid")
       assert html =~ "Add widgets from the panel"
-      # ...so the Show-grid toggle works on an empty board too.
-      assert render_click(view, "toggle_grid_lines", %{}) =~ "radial-gradient"
+      # ...with its guides on by default (they show the field's extent), and
+      # the Show-grid toggle works on an empty board too.
+      assert html =~ "radial-gradient"
+      refute render_click(view, "toggle_grid_lines", %{}) =~ "radial-gradient"
     end
 
-    test "the Show-grid toggle renders cell guides (off by default)", %{conn: conn} do
+    test "the Show-grid toggle renders cell guides (on by default while editing)", %{
+      conn: conn
+    } do
       {conn, user} = sign_in(conn)
       dashboard = fixture_dashboard(user.uuid)
       {:ok, dashboard} = Dashboards.add_widget(dashboard, "core.note")
 
+      # On by default: they show the extent of the field being edited (Max's
+      # boss, 2026-12-01: "it wasn't clear that the whole field is filled up").
+      # A CSS dot lattice — a column's width across, a real 25px row down —
+      # with zero extra DOM.
       {:ok, view, html} = live(conn, "/en/admin/dashboards/#{dashboard.uuid}")
-      refute html =~ "radial-gradient"
-
-      # Guides are a CSS dot lattice pitched in box fractions, so they track
-      # the FITTED cell size — zero extra DOM (per-cell divs would be
-      # thousands of nodes on the fine lattice).
-      on_html = render_click(view, "toggle_grid_lines", %{})
-      assert on_html =~ "radial-gradient"
-      assert on_html =~ "background-size: calc(100% / 64) calc(100% / 36)"
+      assert html =~ "radial-gradient"
+      assert html =~ "background-size: calc(100% / 64) 25px"
 
       refute render_click(view, "toggle_grid_lines", %{}) =~ "radial-gradient"
+      assert render_click(view, "toggle_grid_lines", %{}) =~ "radial-gradient"
+    end
+
+    # Max's boss, 2026-12-01: the fixed-screen artboard shrank (text cut
+    # mid-row) or floated with "lots of space around it".
+    test "the board fills the width, rows are a real 25px, spare rows give drop room", %{
+      conn: conn
+    } do
+      {conn, user} = sign_in(conn)
+      dashboard = fixture_dashboard(user.uuid)
+      {:ok, dashboard} = Dashboards.add_widget(dashboard, "core.note")
+      [%{"id" => note}] = dashboard.layout
+      {:ok, dashboard} = Dashboards.resize_widget(dashboard, note, "l1", 16, 20)
+
+      {:ok, _view, html} = live(conn, "/en/admin/dashboards/#{dashboard.uuid}")
+
+      # 20 rows of widget + 8 spare rows to drop into, 25px each, columns
+      # dividing the width; no scaled artboard.
+      assert html =~ ~s(data-row-px="25")
+      assert html =~ "grid-template-columns: repeat(64, minmax(0, 1fr))"
+      assert html =~ "grid-template-rows: repeat(28, 25px)"
+      refute html =~ "pk-grid-scale-canvas"
+
+      # One column on a phone-width board, each widget keeping its height.
+      assert html =~ "@container pkboard (max-width: 639px)"
+      assert html =~ "--pk-h: 20;"
+
+      # The whole card is the drag handle; the controls are an overlay pill.
+      assert html =~ ~r/class="sortable-item[^"]*pk-drag-handle/
+      assert html =~ "pk-widget-chrome absolute right-1 top-1"
     end
 
     test "renders the server grid with the cell-drag hook, not gridstack", %{conn: conn} do
@@ -287,22 +320,23 @@ defmodule PhoenixKitDashboards.Web.BuilderLiveTest do
 
       {:ok, view, _html} = live(conn, "/en/admin/dashboards/#{dashboard.uuid}")
 
-      # Anywhere on the grid — including below a gap.
+      # Dropped below the clock (16..28 × 0..8) in column 2: the note keeps
+      # the column and settles under the clock, which it overlaps.
       html = render_hook(view, "move_widget_grid", %{"id" => a, "x" => 2, "y" => 10})
+      saved = Dashboards.get(dashboard.uuid)
 
-      assert %{"x" => 2, "y" => 10} =
-               Layout.placement(hd(Dashboards.get(dashboard.uuid).layout), "l1")
-
+      assert %{"x" => 2, "y" => 8} = Dashboards.resolve_placement(saved, a, "l1")
+      assert %{"y" => 0} = Dashboards.resolve_placement(saved, b, "l1")
       assert html =~ ~s(grid-column: 3 / span)
-      assert html =~ ~s(grid-row: 11 / span)
+      assert html =~ ~s(grid-row: 9 / span)
 
-      # An occupied spot is refused (crafted event; the hook never offers one).
-      render_hook(view, "move_widget_grid", %{"id" => b, "x" => 2, "y" => 10})
-
-      refute match?(
-               %{"x" => 2, "y" => 10},
-               Dashboards.resolve_placement(Dashboards.get(dashboard.uuid), b, "l1")
-             )
+      # Dropping the clock (from above) onto the note's spot is never refused
+      # (Max's boss, 2026-12-01): the clock takes it and the note, which now
+      # fits above, rises there — the two swap.
+      render_hook(view, "move_widget_grid", %{"id" => b, "x" => 2, "y" => 8})
+      saved = Dashboards.get(dashboard.uuid)
+      assert %{"x" => 2, "y" => 8} = Dashboards.resolve_placement(saved, b, "l1")
+      assert %{"x" => 2, "y" => 0} = Dashboards.resolve_placement(saved, a, "l1")
     end
 
     test "resize_widget_to sets an absolute span (corner-drag), clamped", %{conn: conn} do
@@ -316,10 +350,11 @@ defmodule PhoenixKitDashboards.Web.BuilderLiveTest do
       render_hook(view, "resize_widget_to", %{"id" => id, "w" => 8, "h" => 5})
       assert %{"w" => 8, "h" => 5} = grid(dashboard.uuid)
 
-      # An out-of-range span is clamped to the SCREENFUL, never persisted raw.
+      # An out-of-range span is clamped (columns, the grid's row cap), never
+      # persisted raw.
       render_hook(view, "resize_widget_to", %{"id" => id, "w" => 999, "h" => 999})
       %{"w" => w, "h" => h} = grid(dashboard.uuid)
-      assert w <= 64 and h <= 36
+      assert w <= 64 and h <= 160
     end
 
     test "each widget card carries the resize hook + min/max bounds for the drag", %{conn: conn} do
